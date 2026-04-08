@@ -1,0 +1,172 @@
+---
+title: "Utilities"
+description: "Helper functions and constants available in the tailslayer namespace."
+---
+
+The `tailslayer` header exposes a small set of utility functions and compile-time constants alongside [`HedgedReader`](/api/hedged-reader). Most are used internally by the library, but all are available to user code.
+
+## Functions
+
+### `pin_to_core`
+
+```cpp
+static inline int pin_to_core(int core_id)
+```
+
+Sets the CPU affinity of the calling thread to a single core via `sched_setaffinity`. Returns `0` on success and `-1` on error (with `errno` set).
+
+```cpp
+// From hedged_reader.hpp
+static inline int pin_to_core(int core_id) {
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(core_id, &cpuset);
+    return sched_setaffinity(0, sizeof(cpuset), &cpuset);
+}
+```
+
+<ParamField path="core_id" type="int">
+  Zero-based logical CPU index to pin the calling thread to.
+</ParamField>
+
+`HedgedReader` calls `pin_to_core` internally for each worker thread. Call it from your main thread with `CORE_MAIN` before constructing a `HedgedReader` to prevent the OS scheduler from migrating the main thread onto a core reserved for workers.
+
+```cpp
+tailslayer::pin_to_core(tailslayer::CORE_MAIN);
+```
+
+---
+
+## `detail` namespace functions
+
+These functions live in `tailslayer::detail` and wrap single low-latency x86 instructions. They are `static inline` and intended to be used in signal and work functions where cycle-precise timing matters.
+
+<Note>
+  These functions are not part of the stable public API surface, but they are available for direct use in user code and are used extensively in the example.
+</Note>
+
+### `detail::clflush_addr`
+
+```cpp
+static inline void clflush_addr(void* addr)
+```
+
+Flushes the cache line containing `addr` from all levels of the CPU cache hierarchy using the `clflush` instruction.
+
+```cpp
+// From hedged_reader.hpp
+static inline void clflush_addr(void *addr) {
+    asm volatile("clflush (%0)" :: "r"(addr) : "memory");
+}
+```
+
+<ParamField path="addr" type="void*">
+  Pointer to the memory location whose cache line should be flushed.
+</ParamField>
+
+Use this before timing a read to ensure the access goes to DRAM rather than cache, which is required for the hedged-read latency measurement to be meaningful.
+
+---
+
+### `detail::mfence_inst`
+
+```cpp
+static inline void mfence_inst()
+```
+
+Issues a full memory fence via the `mfence` instruction, serializing all prior loads and stores before any subsequent memory operations.
+
+```cpp
+// From hedged_reader.hpp
+static inline void mfence_inst() {
+    asm volatile("mfence" ::: "memory");
+}
+```
+
+Use after `clflush_addr` to ensure the flush is globally visible before the timed read begins.
+
+---
+
+### `detail::rdtsc_lfence`
+
+```cpp
+static inline uint64_t rdtsc_lfence()
+```
+
+Reads the Time Stamp Counter (TSC) with a preceding `lfence` to serialize earlier loads before the counter is sampled. Returns the 64-bit cycle count.
+
+```cpp
+// From hedged_reader.hpp
+static inline std::uint64_t rdtsc_lfence() {
+    std::uint64_t lo, hi;
+    asm volatile("lfence\n\t"
+                 "rdtsc"
+                 : "=a"(lo), "=d"(hi));
+    return (hi << 32) | lo;
+}
+```
+
+Use at the **start** of a timed interval. The `lfence` prevents the CPU from reordering earlier loads past the `rdtsc`.
+
+---
+
+### `detail::rdtscp_lfence`
+
+```cpp
+static inline uint64_t rdtscp_lfence()
+```
+
+Reads the TSC using `rdtscp` (which has an implicit partial serialization), then issues a following `lfence` to prevent subsequent instructions from being reordered before the counter read. Returns the 64-bit cycle count.
+
+```cpp
+// From hedged_reader.hpp
+static inline std::uint64_t rdtscp_lfence() {
+    std::uint64_t lo, hi;
+    std::uint32_t aux;
+    asm volatile("rdtscp"
+                 : "=a"(lo), "=d"(hi), "=c"(aux));
+    asm volatile("lfence" ::: "memory");
+    return (hi << 32) | lo;
+}
+```
+
+Use at the **end** of a timed interval. The `lfence` after `rdtscp` prevents the processor from speculatively executing instructions that come after the measurement point.
+
+<Tip>
+  Use `rdtsc_lfence` for the start timestamp and `rdtscp_lfence` for the end timestamp to get the tightest, most accurate interval measurement.
+</Tip>
+
+---
+
+## Constants
+
+All constants are `inline constexpr` and defined in the `tailslayer` namespace.
+
+| Constant | Value | Description |
+|---|---|---|
+| `DEFAULT_CHANNEL_OFFSET` | `256` | Default byte offset between the start of consecutive channel slots in the hugepage. |
+| `DEFAULT_CHANNEL_BIT` | `8` | Default physical address bit used by the memory controller to select a DRAM channel. |
+| `DEFAULT_NUM_CHANNELS` | `2` | Default number of DRAM channels assumed to be present. |
+| `DEFAULT_NUM_REPLICAS` | `2` | Default number of replicas written per `insert` call and threads spawned by `start_workers`. |
+| `SUPERPAGE_SIZE` | `1073741824` (1 GB) | Size of the hugepage allocated for replica storage. Equals `1ULL << 30`. |
+| `CORE_MEAS_A` | `11` | Logical CPU index for the first replica worker thread. |
+| `CORE_MEAS_B` | `12` | Logical CPU index for the second replica worker thread. |
+| `CORE_MAIN` | `14` | Logical CPU index recommended for the main application thread. |
+
+From `hedged_reader.hpp`:
+
+```cpp
+inline constexpr int DEFAULT_CHANNEL_OFFSET = 256;
+inline constexpr int DEFAULT_CHANNEL_BIT    = 8;
+inline constexpr int DEFAULT_NUM_CHANNELS   = 2;
+inline constexpr std::size_t DEFAULT_NUM_REPLICAS = 2;
+inline constexpr std::uint64_t SUPERPAGE_SIZE     = (1ULL << 30);
+
+inline constexpr int CORE_MEAS_A = 11;
+inline constexpr int CORE_MEAS_B = 12;
+inline constexpr int CORE_MAIN   = 14;
+```
+
+<Warning>
+  `CORE_MEAS_A`, `CORE_MEAS_B`, and `CORE_MAIN` are hardcoded for a specific NUMA/CPU topology. Verify that these core indices exist and are not used by other latency-sensitive processes on your system before running. Pass custom values to the `HedgedReader` constructor or `pin_to_core` if your topology differs.
+</Warning>

@@ -1,0 +1,130 @@
+---
+title: Installation
+description: How to add Tailslayer to your project, enable 1GB hugepages, and build the example with Make or CMake.
+---
+
+Tailslayer is header-only. There is no compilation step for the library itself — you copy one directory into your project and include a single header.
+
+## Requirements
+
+- **C++17** or later
+- **Linux** — the library uses `mmap` with `MAP_HUGETLB`, `mlock`, and `sched_setaffinity`, all of which are Linux-specific
+- **pthreads** — worker threads are managed via `std::thread` linked against `pthread`
+- **1GB hugepages** — Tailslayer allocates a single 1GB superpage to back all channel replicas; the page must be available at runtime
+
+<Note>
+  The `mmap` call requests a 1GB hugepage with `MAP_HUGETLB | (30 << MAP_HUGE_SHIFT)`. If no 1GB hugepages are reserved, `mmap` will fail and `HedgedReader` construction will abort. You must enable them before running your program.
+</Note>
+
+## Setup
+
+<Steps>
+  <Step title="Enable 1GB hugepages">
+    Reserve at least one 1GB hugepage. The number you need equals the number of `HedgedReader` instances your program will create.
+
+    To reserve pages for the current boot only:
+
+    ```bash
+    echo 4 > /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
+    ```
+
+    To make the reservation persist across reboots, add the kernel parameter to your bootloader configuration:
+
+    ```bash
+    # /etc/default/grub
+    GRUB_CMDLINE_LINUX_DEFAULT="... hugepagesz=1G hugepages=4"
+    ```
+
+    Then regenerate your GRUB config and reboot:
+
+    ```bash
+    sudo update-grub
+    sudo reboot
+    ```
+
+    Verify the reservation after boot:
+
+    ```bash
+    cat /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
+    ```
+  </Step>
+
+  <Step title="Copy the header into your project">
+    Clone or download the repository, then copy the `include/tailslayer/` directory into your project:
+
+    ```bash
+    cp -r tailslayer/include/tailslayer your-project/include/tailslayer
+    ```
+
+    The only file that matters is `include/tailslayer/hedged_reader.hpp`. The directory structure must be preserved so the include path resolves correctly.
+  </Step>
+
+  <Step title="Include the header">
+    Add the include to any source file that uses the library:
+
+    ```cpp
+    #include <tailslayer/hedged_reader.hpp>
+    ```
+
+    Make sure your compiler can find the `include/` directory (see the build step below).
+  </Step>
+
+  <Step title="Build your project">
+    Tailslayer requires `-std=c++17`, `-pthread`, and `-D_GNU_SOURCE`, and your include path must point to the directory containing the `tailslayer/` folder. Choose Make or CMake:
+
+    <CodeGroup>
+
+    ```bash Make
+    make
+    ./tailslayer_example
+    ```
+
+    ```bash CMake
+    cmake -B build
+    cmake --build build
+    ./build/tailslayer_example
+    ```
+
+    </CodeGroup>
+
+    The reference Makefile and CMakeLists.txt show the required flags in full:
+
+    <CodeGroup>
+
+    ```makefile Makefile
+    CXX = g++
+    CXXFLAGS = -O3 -std=c++17 -pthread -D_GNU_SOURCE -Iinclude
+    LDFLAGS = -pthread
+
+    TARGET = tailslayer_example
+
+    all: $(TARGET)
+
+    $(TARGET): tailslayer_example.cpp
+    	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
+
+    clean:
+    	rm -f $(TARGET)
+    ```
+
+    ```cmake CMakeLists.txt
+    cmake_minimum_required(VERSION 3.16)
+    project(tailslayer CXX)
+
+    set(CMAKE_CXX_STANDARD 17)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+    add_library(tailslayer INTERFACE)
+    target_include_directories(tailslayer INTERFACE include)
+
+    add_executable(tailslayer_example tailslayer_example.cpp)
+    target_link_libraries(tailslayer_example PRIVATE tailslayer pthread)
+    ```
+
+    </CodeGroup>
+
+    <Warning>
+      The example binary must run on a machine with 1GB hugepages reserved and sufficient CPU cores available for pinning. Running it inside a container or VM that lacks hugepage support will cause `mmap` to fail at startup.
+    </Warning>
+  </Step>
+</Steps>

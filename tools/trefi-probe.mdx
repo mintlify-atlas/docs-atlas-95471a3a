@@ -1,0 +1,159 @@
+---
+title: 'DRAM refresh timing probe'
+description: 'Detect and measure the DRAM refresh interval (tREFI) by recording clflush+reload latency spikes over time.'
+keywords: ['tREFI', 'DRAM refresh', 'clflush', 'latency', 'spike', 'timing', 'DDR4']
+---
+
+`discovery/trefi_probe.c` probes a single memory address in a tight loop using `clflush` + reload timing. When the DRAM controller issues a refresh command, the reload stalls noticeably longer than normal. The probe captures the timestamp and latency of every spike, then analyses the inter-spike intervals to determine whether refreshes are arriving at the expected tREFI periodicity (~7.8 µs on DDR4).
+
+This is useful for verifying that tREFI jitter is observable via software timing before relying on it for hedged-read scheduling.
+
+## Build and run
+
+<Steps>
+  <Step title="Build">
+    ```bash
+    gcc -O2 -o trefi_probe trefi_probe.c -lm
+    ```
+  </Step>
+  <Step title="Allocate a 2 MB hugepage">
+    The probe maps a 2 MB hugepage to keep the target address TLB-resident. Reserve one before running:
+
+    ```bash
+    sudo bash -c 'echo 64 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages'
+    ```
+
+    <Warning>
+      If `mmap` fails, the error output includes this exact command as a hint.
+    </Warning>
+  </Step>
+  <Step title="Run with real-time priority on an isolated core">
+    ```bash
+    sudo chrt -f 99 taskset -c 3 ./trefi_probe
+    ```
+
+    `chrt -f 99` prevents OS scheduler preemption from creating false spikes. `taskset -c 3` pins the probe to a single core so TSC readings are consistent.
+
+    <Warning>
+      Root privileges are required for `chrt` real-time scheduling. Running without them produces noisier results and may miss genuine refresh spikes.
+    </Warning>
+  </Step>
+</Steps>
+
+## CLI flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--probes N` | `20000000` | Total number of clflush+reload iterations |
+| `--threshold N` | — | Manual spike threshold in cycles (overrides auto-calibration) |
+| `--trefi-us F` | `7.8` | Expected tREFI period in microseconds |
+| `--thresh-mult F` | `2.0` | Multiplier applied to the calibration median to set the spike threshold |
+
+## How it works
+
+### Timed probe
+
+Each iteration calls the following sequence to measure a single reload latency:
+
+```c
+static inline uint64_t timed_probe(volatile char *addr)
+{
+    clflush_addr(addr);   // evict the cache line
+    mfence_inst();        // ensure the flush is visible to memory
+    lfence_inst();        // serialize before the timer read
+    uint64_t t0 = rdtsc_lfence();
+    *(volatile char *)addr; // reload — stalls if DRAM is refreshing
+    uint64_t t1 = rdtscp_lfence();
+    return t1 - t0;
+}
+```
+
+`rdtsc` / `rdtscp` with surrounding fence instructions give serialized, cycle-accurate timestamps. Any reload that exceeds the spike threshold is recorded with its absolute TSC value and latency.
+
+### Calibration phase
+
+Before the main probe loop, the tool runs 500,000 probes and sorts the results to compute:
+
+- median, p90, p99, p99.9, p99.99
+
+The spike threshold defaults to `2.0 × median` (configurable with `--thresh-mult`). Use `--threshold N` to override with a fixed cycle count if the system is too noisy for auto-calibration to work reliably.
+
+### Periodicity analysis
+
+After probing, inter-spike intervals are computed and binned into three harmonic windows of the expected tREFI:
+
+| Harmonic | Window |
+|----------|--------|
+| 1T | ±15% of tREFI |
+| 2T | ±15% of 2× tREFI |
+| 3T | ±15% of 3× tREFI |
+
+The fraction of intervals that fall into any harmonic window determines the verdict:
+
+| Harmonic fraction | Verdict |
+|-------------------|---------|
+| > 30% | `PERIODIC` — tREFI is visible via clflush timing |
+| 15–30% | `WEAK SIGNAL` — borderline; consider more probes or a lower threshold |
+| < 15% | `NO PERIODIC SIGNAL` — spikes are likely controller noise, not refresh |
+
+### Histogram peak finding
+
+A fine-grained 200-bin histogram is built over the range [0.5T, 1.5T] to locate the actual peak inter-spike interval. This gives the measured tREFI cycle count and the deviation from the expected value.
+
+## Output
+
+Spike data is written to **stdout** as CSV, one row per spike:
+
+```text
+abs_tsc,latency_cyc
+```
+
+| Column | Description |
+|--------|-------------|
+| `abs_tsc` | Absolute TSC value at the start of the stalled reload |
+| `latency_cyc` | Reload latency in TSC cycles |
+
+All diagnostic output (calibration stats, periodicity analysis, verdict) is written to **stderr**, so CSV and analysis can be separated cleanly:
+
+```bash
+sudo chrt -f 99 taskset -c 3 ./trefi_probe > spikes.csv
+```
+
+### Example stderr output
+
+```text
+TSC: 3.600 GHz
+Expected tREFI: 7.8 us = 28080 cycles
+
+=== CALIBRATING ===
+  500000 probes: median=210 p90=248 p99=312 p99.9=1840 p99.99=28312
+  Threshold: 420 (2.0x median)
+  Calibration spikes: 52 (0.010%)
+
+=== PROBING (20000000 probes) ===
+  Duration: 43.17 s
+  Spikes: 5523 (0.0276%)
+
+=== PERIODICITY ANALYSIS ===
+  Expected tREFI: 28080 cycles (7.8 us)
+  Intervals: 5522 total
+  1T (±15%): 3891 (70.5%)
+  2T (±15%): 812 (14.7%)
+  3T (±15%): 201 (3.6%)
+  Other:     618 (11.2%)
+  Harmonic total: 88.8%
+
+  Histogram peak: 27950 cycles (7.76 us), count=412
+  Expected:       28080 cycles (7.80 us)
+  Deviation:      0.5%
+
+  Spike latency: min=421 avg=1203 max=34812 cycles
+  Spike latency: min=117.0 avg=334.1 max=9670.0 ns
+
+  VERDICT: PERIODIC — 89% of intervals at tREFI harmonics
+  tREFI is visible via clflush timing on this DDR4 system
+```
+
+<Note>
+  Results vary significantly by hardware. Systems with fine-grained refresh (FGR) or non-standard tREFI settings may produce different harmonic distributions. If you see a `WEAK SIGNAL` verdict, try increasing `--probes` or lowering `--thresh-mult` to capture more spikes.
+</Note>

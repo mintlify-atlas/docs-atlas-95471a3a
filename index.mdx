@@ -1,97 +1,72 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Tailslayer"
+description: "A C++ header-only library that eliminates tail latency in RAM reads by hedging across independent DRAM channels."
 ---
 
-## Setting up
+Tailslayer reduces the worst-case latency spikes in RAM reads caused by DRAM refresh stalls. It replicates your data across multiple independent DRAM channels with uncorrelated refresh schedules, then issues hedged reads across all replicas simultaneously — returning as soon as the fastest one responds.
 
-Get your documentation site up and running in minutes.
+Works on AMD, Intel, and Graviton using undocumented channel scrambling offsets discovered through hardware analysis.
 
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/installation">
+    Copy the header into your project and start building in minutes.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Write your first hedged reader with a working code example.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="How It Works" icon="microchip" href="/concepts/how-it-works">
+    Understand DRAM refresh stalls and how channel hedging eliminates them.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="API Reference" icon="code" href="/api/hedged-reader">
+    Full reference for HedgedReader, ArgList, and utility functions.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What Tailslayer solves
 
-Everything you need to create world-class documentation.
+DRAM refresh is a mandatory periodic operation that temporarily blocks all reads to a memory row. These stalls create latency spikes — typically a few microseconds — that appear as outliers in your p99 and p999 measurements.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+Tailslayer eliminates these spikes by:
 
-## Need inspiration?
+1. Storing each value redundantly across multiple DRAM channels
+2. Pinning a dedicated worker thread per channel to a separate CPU core
+3. Firing all reads simultaneously when your signal triggers
+4. Completing as soon as any channel responds — bypassing any stalled channel
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Include the header">
+    Copy `include/tailslayer` into your project and add `#include <tailslayer/hedged_reader.hpp>`.
+  </Step>
+  <Step title="Define your signal function">
+    Write a function that waits for your event and returns the index to read.
+  </Step>
+  <Step title="Define your work function">
+    Write a function that receives the value immediately after the read completes.
+  </Step>
+  <Step title="Create a HedgedReader and insert values">
+    Instantiate `tailslayer::HedgedReader` with your type and functions, insert your data, and call `start_workers()`.
+  </Step>
+</Steps>
+
+## Key features
+
+<CardGroup cols={2}>
+  <Card title="Header-only" icon="file-code">
+    Single `#include` — no build system changes, no linking, no dependencies beyond pthreads.
+  </Card>
+  <Card title="Cross-platform" icon="server">
+    Validated on AMD, Intel, and AWS Graviton using discovered channel offset constants.
+  </Card>
+  <Card title="Zero-overhead templates" icon="bolt">
+    Signal and work functions are template parameters inlined at compile time.
+  </Card>
+  <Card title="Hugepage-backed storage" icon="database">
+    Uses 1GB hugepages with `mlock` to keep replicas resident and avoid page faults on the hot path.
+  </Card>
+  <Card title="Automatic core pinning" icon="cpu">
+    Each replica worker is pinned to a separate CPU core for deterministic, interference-free reads.
+  </Card>
+  <Card title="Argument forwarding" icon="arrows-turn-to-dots">
+    Pass compile-time arguments to both the signal and work functions via `ArgList`.
+  </Card>
+</CardGroup>

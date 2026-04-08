@@ -1,0 +1,182 @@
+---
+title: 'How it works'
+description: 'A complete walkthrough of Tailslayer architecture: hugepage allocation, replica placement, address interleaving, and the worker thread read path.'
+---
+
+Tailslayer combines three ideas into a single, low-overhead mechanism: **physically-contiguous hugepage allocation** for predictable channel placement, **replica interleaving** to put identical data on independent DRAM channels, and **concurrent hedged reads** so the first non-stalled channel always wins.
+
+## Memory layout
+
+All replicas share a single **1 GB hugepage** allocated with `MAP_HUGETLB`:
+
+```cpp
+replica_page_ = mmap(nullptr, SUPERPAGE_SIZE, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | (30 << MAP_HUGE_SHIFT), -1, 0);
+```
+
+`SUPERPAGE_SIZE = 1ULL << 30` — exactly one gigabyte. The `30 << MAP_HUGE_SHIFT` flag requests the 1 GB page size specifically, as opposed to the 2 MB variant.
+
+After allocation, the page is faulted in and locked:
+
+```cpp
+std::memset(replica_page_, 0x42, SUPERPAGE_SIZE);
+mlock(replica_page_, SUPERPAGE_SIZE);
+```
+
+`memset` forces the OS to back every page with physical memory immediately. `mlock` prevents the kernel from ever swapping the region out. Together they guarantee that every subsequent access goes to a pinned, physically-contiguous DRAM region — a prerequisite for reliable channel arithmetic.
+
+<Note>
+  Hugepages are physically contiguous by construction. This is what makes the channel offset calculation meaningful: adding 256 bytes to a virtual address within the hugepage adds exactly 256 to the corresponding physical address.
+</Note>
+
+## Replica placement
+
+Once the hugepage is mapped, each replica's base pointer is computed by stepping `channel_offset_` bytes from the hugepage base:
+
+```cpp
+char* base = static_cast<char*>(replica_page_);
+for (std::size_t i = 0; i < N; ++i) {
+    replicas_[i] = reinterpret_cast<T*>(base + (i * channel_offset_));
+}
+```
+
+With `DEFAULT_CHANNEL_OFFSET = 256` and `DEFAULT_CHANNEL_BIT = 8`, each 256-byte step flips bit 8 of the physical address, routing the new replica to the next DRAM channel. Replica 0 lands on channel 0, replica 1 on channel 1, and so on.
+
+## Address interleaving across the hugepage
+
+A naïve layout would place all elements of replica 0 contiguously, followed by all elements of replica 1. That would break channel assignment the moment an element's address crossed the next 256-byte boundary, because the byte offset within the hugepage would re-enter channel 0's address space.
+
+Tailslayer solves this with a **chunk-based interleaving scheme**. The hugepage is divided into fixed-size chunks of `channel_offset_ / sizeof(T)` elements. Within each chunk, all elements belong to the same channel. Consecutive chunks alternate channels:
+
+```
+[ chunk0_ch0 | chunk0_ch1 | chunk1_ch0 | chunk1_ch1 | ... ]
+```
+
+The precomputed constants that drive this layout:
+
+```cpp
+std::size_t elements_per_chunk = channel_offset_ / sizeof(T);
+chunk_mask_  = elements_per_chunk - 1;
+chunk_shift_ = __builtin_ctzll(elements_per_chunk);
+stride_in_elements_ = (num_channels_ * channel_offset_) / sizeof(T);
+```
+
+`chunk_shift_` is the log₂ of `elements_per_chunk` (valid because `channel_offset_` is always a power of two). `stride_in_elements_` is the total number of elements in one full round of channels — one chunk per channel.
+
+## Address translation: logical index to physical pointer
+
+`get_next_logical_index_address` converts a caller-facing logical index into the correct physical pointer for a given replica:
+
+```cpp
+[[gnu::always_inline]] inline T* get_next_logical_index_address(
+    std::size_t replica_idx, std::size_t logical_index) const
+{
+    std::size_t chunk_idx        = logical_index >> chunk_shift_;
+    std::size_t offset_in_chunk  = logical_index & chunk_mask_;
+    std::size_t element_offset   = (chunk_idx * stride_in_elements_) + offset_in_chunk;
+
+    return replicas_[replica_idx] + element_offset;
+}
+```
+
+<Steps>
+  <Step title="Determine which chunk the index falls into">
+    `chunk_idx = logical_index >> chunk_shift_` — equivalent to dividing by `elements_per_chunk`, implemented as a fast bit-shift.
+  </Step>
+  <Step title="Determine position within the chunk">
+    `offset_in_chunk = logical_index & chunk_mask_` — equivalent to modulo, implemented as a fast bitmask.
+  </Step>
+  <Step title="Compute the element offset from the replica base">
+    `element_offset = (chunk_idx * stride_in_elements_) + offset_in_chunk` — skips past all previous full strides, then lands at the correct position within the current chunk.
+  </Step>
+  <Step title="Return the typed pointer">
+    Adding `element_offset` to `replicas_[replica_idx]` — the channel-specific base pointer — gives the exact address of the element on the target channel.
+  </Step>
+</Steps>
+
+This calculation is marked `[[gnu::always_inline]]` so the compiler folds it into the surrounding code with no function call overhead.
+
+## Worker threads
+
+One thread is launched per replica. Each thread is pinned to a dedicated CPU core to eliminate scheduling jitter and cache interference:
+
+| Replica | Core constant | Default core |
+|---|---|---|
+| 0 | `CORE_MEAS_A` | 11 |
+| 1 | `CORE_MEAS_B` | 12 |
+| 2+ | `CORE_MEAS_B + i - 1` | 13, 14, … |
+
+The main application thread is pinned to `CORE_MAIN = 14`. With the default 2-replica configuration, cores 11 and 12 are used for workers and core 14 is free for the main thread.
+
+<Note>
+  When using more than 2 replicas, the extrapolated worker cores (13, 14, …) overlap with `CORE_MAIN`. Adjust your core assignments accordingly when using N > 2.
+</Note>
+
+### Worker loop
+
+```cpp
+void worker_func(std::size_t worker_idx) {
+    pin_to_core(cores_[worker_idx]);
+
+    std::size_t read_index = wait_work(WaitArgs...);
+
+    T* target_addr = get_next_logical_index_address(worker_idx, read_index);
+
+    // The actual read — passed directly to the inline worker function
+    final_work(*target_addr, WorkArgs...);
+}
+```
+
+<Steps>
+  <Step title="Pin to core">
+    `pin_to_core` calls `sched_setaffinity` to bind the thread to its dedicated CPU core. From this point the thread is never preempted onto another core.
+  </Step>
+  <Step title="Wait for the signal">
+    `wait_work` is the **signal function** you provide. It spins (or waits on any mechanism you choose) until the application signals that a read is needed. It returns the logical index to read.
+  </Step>
+  <Step title="Resolve the address">
+    `get_next_logical_index_address` translates the logical index to this replica's physical address on its assigned DRAM channel.
+  </Step>
+  <Step title="Read and dispatch">
+    `*target_addr` performs the DRAM load. The value is passed immediately to `final_work` — your **work function** — with no intermediate buffering or synchronisation.
+  </Step>
+</Steps>
+
+Because all worker threads call `wait_work` with the same arguments and unblock together, all reads fire concurrently. Whichever channel is not in a refresh stall returns first, and that thread's `final_work` call carries the result.
+
+## Inserting data
+
+`insert` writes a value to every replica, performing the channel-aware address calculation for each:
+
+```cpp
+void insert(T val) {
+    for (std::size_t i = 0; i < N; ++i) {
+        T* target_addr = get_next_logical_index_address(i, logical_index_);
+        *target_addr = val;
+    }
+    ++logical_index_;
+}
+```
+
+Logical indices are assigned sequentially. The caller works with indices 0, 1, 2, … without needing to know anything about channels or physical addresses.
+
+## Capacity
+
+The maximum number of elements that fit in the hugepage is:
+
+```cpp
+std::size_t stride_bytes  = num_channels_ * channel_offset_;
+std::size_t max_strides   = SUPERPAGE_SIZE / stride_bytes;
+capacity_                 = max_strides * elements_per_chunk;
+```
+
+With the defaults (`SUPERPAGE_SIZE = 1 GB`, `channel_offset_ = 256`, `num_channels_ = 2`, `sizeof(T) = 1`), this yields 256 million elements per logical index space — split evenly across two channels.
+
+<CardGroup cols={2}>
+  <Card title="DRAM refresh" icon="wave-pulse" href="/concepts/dram-refresh">
+    Why DRAM cells must be periodically refreshed and how refresh stalls cause p99 latency spikes.
+  </Card>
+  <Card title="Channel hedging" icon="shuffle" href="/concepts/channel-hedging">
+    How independent refresh schedules across DRAM channels are exploited to eliminate tail latency.
+  </Card>
+</CardGroup>

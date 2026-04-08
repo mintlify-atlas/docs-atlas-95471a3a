@@ -1,0 +1,243 @@
+---
+title: "HedgedReader"
+description: "Primary class for hedged reads across DRAM channels."
+---
+
+`tailslayer::HedgedReader` allocates a 1 GB hugepage, distributes N replicas of your data across physical DRAM channels, and races N worker threads to read the value as soon as a user-supplied signal fires. The fastest read wins.
+
+## Class template signature
+
+```cpp
+template <typename T, auto wait_work, auto final_work,
+          typename WaitArgs = ArgList<>,
+          typename WorkArgs = ArgList<>,
+          std::size_t N = DEFAULT_NUM_REPLICAS>
+class HedgedReader;
+```
+
+The primary template is declared above; the usable specialization is:
+
+```cpp
+template <typename T, auto wait_work, auto final_work,
+          auto... WaitArgs, auto... WorkArgs, std::size_t N>
+class HedgedReader<T, wait_work, final_work,
+                   ArgList<WaitArgs...>, ArgList<WorkArgs...>, N>;
+```
+
+## Template parameters
+
+<ParamField path="T" type="typename">
+  The value type stored in the hugepage and passed to `final_work` after each read. Must be trivially copyable.
+</ParamField>
+
+<ParamField path="wait_work" type="auto (function pointer / constexpr callable)">
+  The signal function. Called once per worker thread. Must block until the read should fire, then return a `std::size_t` logical index indicating which element to read.
+
+  Signature: `std::size_t wait_work(WaitArgs...)`
+</ParamField>
+
+<ParamField path="final_work" type="auto (function pointer / constexpr callable)">
+  The work function. Called immediately after each worker reads its replica. Receives the dereferenced value plus any compile-time `WorkArgs`.
+
+  Signature: `void final_work(T val, WorkArgs...)`
+</ParamField>
+
+<ParamField path="WaitArgs" type="typename" default="ArgList<>">
+  An [`ArgList`](/api/arg-list) of compile-time constants forwarded verbatim to every `wait_work` call. Defaults to no extra arguments.
+</ParamField>
+
+<ParamField path="WorkArgs" type="typename" default="ArgList<>">
+  An [`ArgList`](/api/arg-list) of compile-time constants forwarded verbatim to every `final_work` call. Defaults to no extra arguments.
+</ParamField>
+
+<ParamField path="N" type="std::size_t" default="DEFAULT_NUM_REPLICAS (2)">
+  Number of replicas written on each `insert` call and the number of worker threads spawned by `start_workers`. Cannot exceed `num_channels`.
+</ParamField>
+
+## Constructor
+
+```cpp
+HedgedReader(int channel_offset = DEFAULT_CHANNEL_OFFSET,
+             int channel_bit   = DEFAULT_CHANNEL_BIT,
+             std::size_t num_channels = DEFAULT_NUM_CHANNELS)
+```
+
+Allocates the 1 GB hugepage with `mmap`, zeros-and-locks it with `memset` + `mlock`, computes channel layout geometry, and pre-assigns worker cores.
+
+<ParamField path="channel_offset" type="int" default="256">
+  Byte distance between the start of consecutive channel slots within the hugepage. Must be a multiple of `sizeof(T)` — enforced by `assert`.
+</ParamField>
+
+<ParamField path="channel_bit" type="int" default="8">
+  Physical address bit used by the memory controller to select a DRAM channel. Used to verify channel geometry (stored; currently informational).
+</ParamField>
+
+<ParamField path="num_channels" type="std::size_t" default="2">
+  Number of DRAM channels available. Must be `>= N` — enforced by `assert`.
+</ParamField>
+
+<Warning>
+  Two assertions fire in the constructor body:
+
+  - `channel_offset % sizeof(T) == 0` — channel offset must evenly divide into elements of type `T`.
+  - `N <= num_channels` — you cannot have more replicas than channels.
+
+  Both trigger `abort()` on failure because they use `assert`.
+</Warning>
+
+## Public methods
+
+### `insert`
+
+```cpp
+void insert(T val)
+```
+
+Copies `val` into each of the N replicas at the channel-interleaved address corresponding to the current logical index, then increments the internal counter.
+
+The target address for replica `i` at logical index `k` is computed as:
+
+```
+chunk_idx        = k >> chunk_shift
+offset_in_chunk  = k  & chunk_mask
+element_offset   = chunk_idx * stride_in_elements + offset_in_chunk
+address          = replicas[i] + element_offset
+```
+
+<Warning>
+  Asserts `logical_index + 1 < capacity` before writing. Inserting beyond capacity aborts the process.
+</Warning>
+
+---
+
+### `start_workers`
+
+```cpp
+void start_workers()
+```
+
+Spawns N `std::thread` instances, each running the internal `worker_func`. Every worker immediately pins itself to its assigned core via `pin_to_core`, then calls `wait_work` to block until the signal fires.
+
+After launching all threads the call sleeps for **10 ms** (`usleep(10000)`) to guarantee the threads have been scheduled and pinned before the caller proceeds.
+
+<Note>
+  Call `insert` for all values you need before calling `start_workers`. Workers read immediately after `wait_work` returns; inserting after that point creates a data race.
+</Note>
+
+---
+
+### `size`
+
+```cpp
+std::size_t size() const
+```
+
+Returns the number of logical elements inserted so far (the value of the internal `logical_index_` counter).
+
+---
+
+### `capacity`
+
+```cpp
+std::size_t capacity() const
+```
+
+Returns the maximum number of logical elements that fit inside the 1 GB hugepage given the current channel geometry:
+
+```
+stride_bytes    = num_channels * channel_offset
+max_strides     = SUPERPAGE_SIZE / stride_bytes
+capacity        = max_strides * (channel_offset / sizeof(T))
+```
+
+## Destructor
+
+```cpp
+~HedgedReader()
+```
+
+Joins all N worker threads (blocks until each `wait_work` + `final_work` pair has completed), then `munmap`s the 1 GB hugepage. The destructor is safe to call even if `start_workers` was never called, because it checks `joinable()` before joining.
+
+## Full usage example
+
+The following example is taken directly from `tailslayer_example.cpp`.
+
+```cpp
+#include <tailslayer/hedged_reader.hpp>
+#include <iostream>
+
+// Signal function — blocks until ~2 billion cycles have elapsed,
+// then returns index 1 (the second inserted value).
+[[gnu::always_inline]] inline std::size_t dummy_read_signal() {
+    uint64_t starting_time_dumb = tailslayer::detail::rdtsc_lfence();
+    tailslayer::detail::rdtsc_lfence();
+    uint64_t num_cycles{0};
+    do {
+        num_cycles = tailslayer::detail::rdtsc_lfence() - starting_time_dumb;
+    } while (num_cycles < 2000000000);
+
+    std::size_t index_to_read = 1;
+    return index_to_read;
+}
+
+// Work function — called with the value as soon as it's read.
+template <typename T>
+[[gnu::always_inline]] inline void dummy_final_work(T val) {
+    asm volatile("" :: "r"(val)); // prevent dead-code elimination
+    std::cout << "Val: " << +val << "\n";
+}
+
+int main() {
+    using target_size_t = uint8_t;
+
+    // Pin the main thread to its dedicated core.
+    tailslayer::pin_to_core(tailslayer::CORE_MAIN);
+
+    // Instantiate with no extra args.
+    tailslayer::HedgedReader<
+        target_size_t,
+        dummy_read_signal,
+        dummy_final_work<target_size_t>
+    > reader{};
+
+    reader.insert(0x43);
+    reader.insert(0x44);
+    reader.start_workers();
+
+    return 0;
+}
+```
+
+### Example with compile-time arguments
+
+Pass compile-time constants via [`ArgList`](/api/arg-list) when your signal or work functions need configuration:
+
+```cpp
+// Signal function with two int args.
+[[gnu::always_inline]] inline std::size_t dummy_read_signal2(int arg1, int arg2) {
+    std::cout << "Hi with args: " << arg1 << " " << arg2 << "\n";
+    return 0;
+}
+
+// Work function with one extra int arg.
+template <typename T>
+[[gnu::always_inline]] inline void dummy_final_work2(T val, int arg2) {
+    std::cout << "Hi with args: " << val << " " << arg2 << "\n";
+}
+
+tailslayer::HedgedReader<
+    target_size_t,
+    dummy_read_signal2,
+    dummy_final_work2<target_size_t>,
+    tailslayer::ArgList<1, 2>,   // forwarded to dummy_read_signal2
+    tailslayer::ArgList<2>       // forwarded to dummy_final_work2
+> reader_args{};
+
+reader_args.insert(0x43);
+reader_args.insert(0x44);
+reader_args.start_workers();
+```
+
+<Tip>
+  Always pin the main thread to `CORE_MAIN` before constructing `HedgedReader` to avoid scheduling interference with the worker cores.
+</Tip>

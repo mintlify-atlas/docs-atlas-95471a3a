@@ -1,0 +1,172 @@
+---
+title: Basic usage
+description: The complete end-to-end pattern for using HedgedReader — pinning threads, inserting values, starting workers, and understanding the object lifecycle.
+---
+
+This page covers the full usage pattern from setup to teardown. Each step builds on the previous one. For the shortest possible working example, jump to the [complete minimal example](#complete-minimal-example) at the bottom.
+
+## Setup
+
+<Steps>
+  <Step title="Pin the main thread">
+    Before creating a `HedgedReader`, pin the main thread to a dedicated core. This prevents the OS scheduler from migrating it and introducing jitter during setup.
+
+    ```cpp
+    tailslayer::pin_to_core(tailslayer::CORE_MAIN);
+    ```
+
+    `CORE_MAIN` is the constant `14`. It is a fixed recommendation for the main thread on the reference hardware. Worker threads are pinned automatically by `HedgedReader` — you only need to pin the thread calling `main`.
+
+    <Note>
+      `pin_to_core` calls `sched_setaffinity(0, ...)` on the calling thread. No root privileges are required, but the core ID must exist on your machine. If your system has fewer than 15 cores, pass a suitable core ID directly instead of using the constant.
+    </Note>
+  </Step>
+
+  <Step title="Define your element type">
+    Choose the C++ type `T` for the values you want to store and read. The example uses `uint8_t`:
+
+    ```cpp
+    using target_size_t = uint8_t;
+    ```
+
+    Any trivially copyable type works. `channel_offset` must be a multiple of `sizeof(T)` — the constructor asserts this at runtime.
+  </Step>
+
+  <Step title="Instantiate HedgedReader">
+    Instantiate `HedgedReader` with three required template parameters: the element type, the signal function, and the work function.
+
+    ```cpp
+    tailslayer::HedgedReader<target_size_t, dummy_read_signal, dummy_final_work<target_size_t>> reader{};
+    ```
+
+    The full template signature is:
+
+    ```cpp
+    template <
+        typename T,                          // element type
+        auto wait_work,                      // signal function
+        auto final_work,                     // work function
+        typename WaitArgs = ArgList<>,       // compile-time args to signal (optional)
+        typename WorkArgs = ArgList<>,       // compile-time args to work (optional)
+        std::size_t N = DEFAULT_NUM_REPLICAS // number of replicas (default 2)
+    >
+    class HedgedReader;
+    ```
+
+    The constructor allocates a 1 GB hugepage with `mmap` using `MAP_HUGETLB`, initialises it with `memset`, and locks it in physical memory with `mlock`. It also precomputes all address-layout constants so none of that work happens in the hot path.
+
+    <Warning>
+      `HedgedReader` requires 1 GB hugepages to be available on your system. Reserve them with `echo 4 > /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages` or follow the [installation guide](/installation) before running your program.
+    </Warning>
+  </Step>
+
+  <Step title="Insert values">
+    Call `reader.insert(val)` for each value you want to store:
+
+    ```cpp
+    reader.insert(0x43);
+    reader.insert(0x44);
+    ```
+
+    Each call copies the value `N` times — once per replica — distributing each copy to a different physical DRAM channel address. The addresses are calculated by `get_next_logical_index_address`, which ensures each replica lands in a separate channel using the configured `channel_offset`.
+
+    You refer to values by their **logical index** — the zero-based position in insertion order. The first `insert` call stores the value at logical index 0, the second at index 1, and so on. This is the same index your signal function returns when the read should fire.
+
+    <Note>
+      The current default is 2 replicas. The total capacity is determined by the hugepage size and channel geometry. Call `reader.capacity()` to check the maximum number of elements you can insert before the internal assert fires.
+    </Note>
+  </Step>
+
+  <Step title="Start workers">
+    Call `start_workers()` after all values are inserted:
+
+    ```cpp
+    reader.start_workers();
+    ```
+
+    This spawns one `std::thread` per replica. Each thread:
+
+    1. Pins itself to its assigned core (`CORE_MEAS_A` = 11 for replica 0, `CORE_MEAS_B` = 12 for replica 1).
+    2. Calls your signal function and blocks there until it returns an index.
+    3. Reads `*target_addr` for that index from its replica.
+    4. Calls your work function with the dereferenced value.
+
+    After launching all threads, `start_workers` sleeps for 10 ms. This delay ensures all workers have been scheduled onto their cores before the function returns. Without it, the threads can freeze attempting to reach cores they have not yet been assigned to.
+
+    <Tip>
+      Insert all your values **before** calling `start_workers`. Once workers are running, they are spinning in the signal function and the reader is live.
+    </Tip>
+  </Step>
+</Steps>
+
+## Lifecycle and cleanup
+
+The `HedgedReader` destructor handles cleanup automatically:
+
+- It joins all worker threads — blocking until every thread has finished its signal and work function.
+- It `munmap`s the 1 GB hugepage, releasing physical memory back to the OS.
+
+Because the destructor joins threads, the program does not exit until all workers have completed their reads. There is no explicit shutdown call required.
+
+```cpp
+// reader goes out of scope here — destructor joins threads and munmaps hugepage
+```
+
+## Complete minimal example
+
+This is the full program from `tailslayer_example.cpp`, using `uint8_t` as the element type:
+
+```cpp
+#include <tailslayer/hedged_reader.hpp>
+#include <iostream>
+
+[[gnu::always_inline]] inline std::size_t dummy_read_signal() {
+    uint64_t starting_time_dumb = tailslayer::detail::rdtsc_lfence();
+    tailslayer::detail::rdtsc_lfence();
+    uint64_t num_cycles{0};
+    do {
+        num_cycles = tailslayer::detail::rdtsc_lfence() - starting_time_dumb;
+    } while (num_cycles < 2000000000);
+
+    std::size_t index_to_read = 1; // Read the second inserted value (0x44)
+    return index_to_read;
+}
+
+template <typename T>
+[[gnu::always_inline]] inline void dummy_final_work(T val) {
+    asm volatile("" :: "r"(val)); // Prevent the compiler from optimising away the read
+    std::cout << "Val: " << +val << "\n";
+}
+
+int main() {
+    using target_size_t = uint8_t;
+    tailslayer::pin_to_core(tailslayer::CORE_MAIN);
+
+    std::cout << "Start tailslayer demo.\n";
+
+    tailslayer::HedgedReader<target_size_t, dummy_read_signal, dummy_final_work<target_size_t>> reader{};
+    reader.insert(0x43); // logical index 0
+    reader.insert(0x44); // logical index 1
+    reader.start_workers();
+
+    std::cout << "End tailslayer demo.\n";
+    return 0;
+}
+```
+
+Build and run:
+
+```bash
+make
+./tailslayer_example
+```
+
+Expected output after the delay:
+
+```
+Start tailslayer demo.
+Val: 68
+End tailslayer demo.
+```
+
+`68` is `0x44` in decimal — the value at logical index 1, read from whichever channel replica was not in a refresh stall.

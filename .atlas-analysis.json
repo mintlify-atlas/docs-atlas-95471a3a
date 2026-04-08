@@ -1,0 +1,93 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "Tailslayer",
+  "projectDescription": "A C++ header-only library that reduces tail latency in RAM reads by replicating data across independent DRAM channels and issuing hedged reads to whichever replica responds first.",
+  "theme": "aspen",
+  "primaryColor": "#94cb04",
+  "lightColor": "#545454",
+  "darkColor": null,
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "installation",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Concepts",
+            "pages": [
+              "concepts/dram-refresh",
+              "concepts/channel-hedging",
+              "concepts/how-it-works"
+            ]
+          },
+          {
+            "group": "Usage Guide",
+            "pages": [
+              "guides/basic-usage",
+              "guides/signal-function",
+              "guides/work-function",
+              "guides/arguments",
+              "guides/configuration"
+            ]
+          },
+          {
+            "group": "Benchmarks & Tools",
+            "pages": [
+              "tools/benchmark",
+              "tools/trefi-probe"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Core API",
+            "pages": [
+              "api/hedged-reader",
+              "api/arg-list",
+              "api/utilities"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Header-only C++ library — single #include to integrate",
+    "Hedged reads across independent DRAM channels eliminate refresh stall tail latency",
+    "Template-based design: plug in custom signal and work functions with zero overhead",
+    "Cross-platform channel scrambling offsets for AMD, Intel, and Graviton",
+    "Optional argument passing to signal and work functions via ArgList",
+    "Automatic core pinning per replica for deterministic timing",
+    "1GB hugepage-backed memory for optimal DRAM locality",
+    "N-way replica support (full N-way in benchmark, 2-channel in main library)"
+  ],
+  "publicApiSurface": [
+    "tailslayer::HedgedReader<T, wait_work, final_work, WaitArgs, WorkArgs, N>",
+    "HedgedReader::insert(T val)",
+    "HedgedReader::start_workers()",
+    "HedgedReader::size()",
+    "HedgedReader::capacity()",
+    "tailslayer::pin_to_core(int core_id)",
+    "tailslayer::ArgList<auto... Vals>",
+    "tailslayer::detail::rdtsc_lfence()",
+    "tailslayer::detail::rdtscp_lfence()",
+    "tailslayer::detail::clflush_addr(void* addr)",
+    "tailslayer::detail::mfence_inst()",
+    "tailslayer::CORE_MAIN",
+    "tailslayer::CORE_MEAS_A",
+    "tailslayer::CORE_MEAS_B",
+    "tailslayer::DEFAULT_CHANNEL_OFFSET",
+    "tailslayer::DEFAULT_CHANNEL_BIT",
+    "tailslayer::DEFAULT_NUM_REPLICAS"
+  ]
+}

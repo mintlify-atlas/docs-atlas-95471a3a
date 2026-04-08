@@ -1,0 +1,142 @@
+---
+title: "ArgList"
+description: "Compile-time argument list for passing values to signal and work functions."
+---
+
+`tailslayer::ArgList` is a variadic non-type template struct that carries compile-time constant values through the [`HedgedReader`](/api/hedged-reader) template. It lets you parameterize your signal and work functions without runtime overhead or dynamic dispatch.
+
+## Definition
+
+```cpp
+template <auto... Vals>
+struct ArgList {};
+```
+
+`ArgList` holds no data at runtime — it is a pure compile-time tag type. The values `Vals...` exist only as template arguments and are expanded at the call site.
+
+## Purpose
+
+`HedgedReader` accepts two `ArgList` specializations as template parameters:
+
+| Template parameter | Role | Default |
+|---|---|---|
+| `WaitArgs` | Arguments forwarded to `wait_work` | `ArgList<>` (no args) |
+| `WorkArgs` | Arguments forwarded to `final_work` | `ArgList<>` (no args) |
+
+When a worker thread fires it calls your functions like this:
+
+```cpp
+// Inside worker_func:
+std::size_t read_index = wait_work(WaitArgs...);   // pack expansion
+final_work(*target_addr, WorkArgs...);              // value first, then pack
+```
+
+The pack expansion happens at compile time, so the generated code is identical to writing the constants directly in the function call.
+
+## How args are forwarded
+
+### To `wait_work`
+
+`wait_work` is called with `WaitArgs...` expanded as positional arguments:
+
+```cpp
+// ArgList<1, 2> expands to:
+wait_work(1, 2);
+```
+
+Your signal function must accept arguments in the same order and types:
+
+```cpp
+[[gnu::always_inline]] inline std::size_t my_signal(int arg1, int arg2) {
+    std::cout << arg1 << " " << arg2 << "\n";
+    return 0; // logical index to read
+}
+```
+
+### To `final_work`
+
+`final_work` receives the dereferenced value from the hugepage as its first argument, followed by `WorkArgs...` expanded as positional arguments:
+
+```cpp
+// ArgList<2> expands to:
+final_work(*target_addr, 2);
+```
+
+Your work function must match this signature:
+
+```cpp
+template <typename T>
+[[gnu::always_inline]] inline void my_work(T val, int extra) {
+    std::cout << val << " " << extra << "\n";
+}
+```
+
+## Example from `tailslayer_example.cpp`
+
+```cpp
+#include <tailslayer/hedged_reader.hpp>
+#include <iostream>
+
+using target_size_t = uint8_t;
+
+// Signal with two compile-time int constants.
+[[gnu::always_inline]] inline std::size_t dummy_read_signal2(int arg1, int arg2) {
+    std::cout << "Hi with args: " << arg1 << " " << arg2 << "\n";
+    return 0;
+}
+
+// Work with one compile-time int constant.
+template <typename T>
+[[gnu::always_inline]] inline void dummy_final_work2(T val, int arg2) {
+    std::cout << "Hi with args: " << val << " " << arg2 << "\n";
+}
+
+// HedgedReader instantiation with ArgList<1, 2> and ArgList<2>:
+tailslayer::HedgedReader<
+    target_size_t,
+    dummy_read_signal2,
+    dummy_final_work2<target_size_t>,
+    tailslayer::ArgList<1, 2>,   // 1 and 2 forwarded to dummy_read_signal2
+    tailslayer::ArgList<2>       // 2 forwarded to dummy_final_work2
+> reader_args{};
+
+reader_args.insert(0x43);
+reader_args.insert(0x44);
+reader_args.start_workers();
+// worker calls: dummy_read_signal2(1, 2)  -> returns 0
+//               dummy_final_work2(0x43, 2)
+```
+
+## Constraints
+
+<Warning>
+  Every value in `ArgList` must be a compile-time constant (a non-type template argument). You cannot pass runtime variables, pointers to stack memory, or objects that are not `constexpr`.
+</Warning>
+
+Valid values include:
+
+- Integer literals: `ArgList<0>`, `ArgList<1, 2>`
+- Enum values: `ArgList<MyEnum::FlagA>`
+- `constexpr` variables of integral or enum type
+- Bitmasks: `ArgList<0xFF>`
+
+Invalid values:
+
+```cpp
+int runtime_val = 42;
+// ERROR: not a compile-time constant
+tailslayer::ArgList<runtime_val> bad{};
+```
+
+## Use cases
+
+| Scenario | Example |
+|---|---|
+| Pass a config index to the signal | `ArgList<0>` |
+| Pass a bitmask to the work function | `ArgList<0xFF>` |
+| Pass multiple discriminants | `ArgList<1, 2>` |
+| No extra args (default) | `ArgList<>` |
+
+<Tip>
+  Prefer `ArgList` over capturing variables in lambdas for the signal and work functions. Because the values are compile-time constants, the compiler can inline and optimize aggressively, which matters in latency-sensitive hot paths.
+</Tip>

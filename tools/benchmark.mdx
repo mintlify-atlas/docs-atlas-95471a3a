@@ -1,0 +1,114 @@
+---
+title: 'Channel-hedged read benchmark'
+description: 'Measure tail latency reduction from hedged reads across independent DRAM channels under quiet and stress conditions.'
+---
+
+The benchmark in `discovery/benchmark/` compares single-channel reads against channel-hedged reads under two traffic conditions: quiet (no contention) and stress (simulated DRAM contention). For each arm it collects p50/p90/p95/p99/p99.9/p99.99/max cycle counts, giving you a complete tail-latency picture.
+
+## The four benchmark arms
+
+| Arm name | Replicas | Stress threads |
+|----------|----------|----------------|
+| `single_quiet` | 1 | No |
+| `dual_quiet` | N (default 2) | No |
+| `single_stress` | 1 | Yes |
+| `dual_stress` | N (default 2) | Yes |
+
+Use `--all` to run all four in sequence, or `--arm <name>` to run a specific arm.
+
+## Build and run
+
+<Steps>
+  <Step title="Build">
+    ```bash
+    cd discovery/benchmark && make
+    ```
+
+    Or compile directly:
+
+    ```bash
+    g++ -O2 -std=c++17 -o hedged_read_cpp main.cpp -pthread
+    ```
+  </Step>
+  <Step title="Run with real-time priority">
+    ```bash
+    sudo chrt -f 99 ./hedged_read_cpp --all --channel-bit 8
+    ```
+
+    `chrt -f 99` sets SCHED_FIFO priority 99. Without it, OS scheduling jitter can pollute tail-latency results.
+
+    To run a single arm:
+
+    ```bash
+    sudo chrt -f 99 ./hedged_read_cpp --arm dual_quiet --channel-bit 8
+    ```
+
+    <Warning>
+      Root privileges are required both for `chrt` real-time scheduling and for reading physical addresses via `/proc/self/pagemap` (needed to verify that replicas landed on different DRAM channels).
+    </Warning>
+  </Step>
+</Steps>
+
+## CLI flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--all` | — | Enable all four benchmark arms |
+| `--arm NAME` | — | Run a specific arm: `single_quiet`, `dual_quiet`, `single_stress`, or `dual_stress` |
+| `--channel-bit N` | `8` | Bit position in the physical address used to determine DRAM channel. Also sets `channel_offset = 1 << N` automatically. |
+| `--channel-offset N` | `256` | Byte offset between replicas (overrides the value derived from `--channel-bit`) |
+| `--channels N` | `2` | Number of DRAM channel replicas |
+| `--core-a N` | `11` | CPU core for the first measurement thread |
+| `--core-b N` | `12` | CPU core for the second measurement thread |
+| `--samples N` | `5000000` | Number of timed reads per arm |
+| `--stress-threads N` | `4` | Number of stress threads (capped at 16) |
+
+<Note>
+  `--channel-bit` is hardware-specific. Bit 8 is a common default for dual-channel DDR4 systems, but the correct value depends on your memory controller's address mapping. Check the `STRESS_CORES` array in `app_config.hpp` to see which cores are used to generate contention — these are pinned independently of `--core-a` / `--core-b`.
+</Note>
+
+## Memory setup
+
+The benchmark allocates two 1 GB hugepages:
+
+- **Replica page** — holds N copies of the target data, each offset by `channel_offset` bytes (default 256) so they fall on different DRAM channels. Physical addresses are read from `/proc/self/pagemap` and the channel assignment is verified before the run starts.
+- **Stress page** — allocated only when a stress arm is selected. Stress threads loop over this region, issuing cache-line flushes to hammer DRAM bandwidth and simulate contention.
+
+<Warning>
+  1 GB hugepages must be pre-allocated before running. Reserve them with:
+
+  ```bash
+  sudo bash -c 'echo 2 > /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages'
+  ```
+
+  If `mmap` fails with `ENOMEM`, hugepages are not available.
+</Warning>
+
+## Stress mode
+
+When a stress arm is active, the benchmark spawns threads pinned to the cores listed in `STRESS_CORES` (default: `{8, 9, 10, 13, 15, 24, 25, 26, 29, 31}`). Each thread repeatedly flushes and reloads cache lines across the stress hugepage to generate DRAM bus contention. The number of active stress threads is controlled by `--stress-threads`.
+
+## CSV output
+
+Results are written to stdout as CSV. The header row is:
+
+```text
+arm,n_samples,n_paired,tsc_ghz,min_cyc,p50_cyc,p90_cyc,p95_cyc,p99_cyc,p999_cyc,p9999_cyc,max_cyc,mean_cyc
+```
+
+| Column | Description |
+|--------|-------------|
+| `arm` | Benchmark arm name (e.g., `dual_quiet`) |
+| `n_samples` | Total reads issued |
+| `n_paired` | Reads where both channel results were within `MAX_PAIR_GAP` (400) cycles |
+| `tsc_ghz` | Measured TSC frequency used to convert cycles to time |
+| `min_cyc` | Minimum observed latency in TSC cycles |
+| `p50_cyc` … `p9999_cyc` | Percentile latency at p50 / p90 / p95 / p99 / p99.9 / p99.99 |
+| `max_cyc` | Maximum observed latency |
+| `mean_cyc` | Mean latency |
+
+Diagnostic output (replica addresses, TSC calibration, channel assignments) is written to stderr so it does not mix with the CSV stream.
+
+## Warmup
+
+Each arm runs 5000 warmup iterations (`WARMUP_ITERS`) before recording samples. This ensures TLB entries and cache structures are warm before measurement begins.

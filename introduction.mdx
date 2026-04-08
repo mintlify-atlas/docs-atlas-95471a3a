@@ -1,0 +1,43 @@
+---
+title: Introduction
+description: What Tailslayer is, the problem it solves, and how it eliminates DRAM refresh tail latency using hedged reads across independent memory channels.
+---
+
+Tailslayer is a C++ header-only library that eliminates tail latency spikes in RAM reads caused by DRAM refresh stalls. It replicates data across independent DRAM channels with uncorrelated refresh schedules and fires hedged reads across all replicas simultaneously, completing as soon as the fastest replica responds.
+
+## The problem: DRAM refresh stalls
+
+DRAM cells leak charge over time and must be periodically refreshed. During a refresh, the memory controller issues a `REF` command that temporarily blocks all reads to the affected rows. This happens roughly every 7.8 µs per row — automatically, at the hardware level, with no way to disable it from software.
+
+The result is a predictable class of latency outliers. Even a simple `mov` instruction into cached-out memory can stall for several microseconds while waiting for the current refresh cycle to complete. At the tail, these stalls appear as p99 or p999 spikes that are difficult to diagnose and nearly impossible to avoid with conventional approaches.
+
+## How Tailslayer solves it
+
+Tailslayer exploits the fact that separate DRAM channels have independent refresh schedulers. A refresh stall on channel 0 does not affect channel 1. By storing each value on multiple channels and reading all copies simultaneously, Tailslayer ensures that at least one replica is available even when others are stalled.
+
+The approach has three parts:
+
+1. **Data replication across channels.** When you call `insert()`, Tailslayer stores the value on each channel at carefully computed offsets that guarantee physical separation across DRAM channels. The channel placement uses undocumented scrambling offsets reverse-engineered through hardware analysis.
+
+2. **Hedged reads.** When your signal fires, every replica worker reads its copy concurrently. The first result to arrive is passed to your work function immediately — the others are discarded.
+
+3. **Core pinning.** Each worker thread is pinned to a dedicated CPU core using `sched_setaffinity`. This eliminates scheduler jitter and ensures reads happen as close to simultaneously as possible.
+
+The channel offsets used internally have been validated on AMD, Intel, and AWS Graviton processors.
+
+## What you'll find in these docs
+
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/installation">
+    Requirements, hugepage setup, and how to build the example with Make or CMake.
+  </Card>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Write your first hedged reader from scratch using a complete working example.
+  </Card>
+  <Card title="How it works" icon="microchip" href="/concepts/how-it-works">
+    A deeper look at DRAM refresh timing, channel separation, and the hedging strategy.
+  </Card>
+  <Card title="API reference" icon="code" href="/api/hedged-reader">
+    Full reference for `HedgedReader`, `ArgList`, `pin_to_core`, and all constants.
+  </Card>
+</CardGroup>

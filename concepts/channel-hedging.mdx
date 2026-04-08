@@ -1,0 +1,95 @@
+---
+title: 'Channel hedging'
+description: 'How Tailslayer replicates data across independent DRAM channels and issues hedged reads to eliminate refresh-induced tail latency.'
+---
+
+A **DRAM channel** is an independent electrical bus connecting the memory controller to one or more RAM modules. Modern CPUs expose multiple channels — typically two to eight — each with its own data path, command queue, and, critically, its own refresh counter.
+
+## Channel independence
+
+Because each channel operates autonomously, the memory controller issues `REF` commands to each channel on separate, uncorrelated schedules. A refresh stall on channel 0 causes zero additional latency for accesses to channel 1. The two channels do not synchronise their refresh timers at boot or at any point during operation.
+
+This independence is the key property that Tailslayer exploits.
+
+## The hedging insight
+
+If the same data lives on two independent channels, and a read is issued to both channels simultaneously, the result is determined by whichever channel responds first. A channel that happens to be in the middle of a refresh stall is simply outrun by the other channel — which, with overwhelming probability, is not stalling at that moment.
+
+The probability that **all** channels are refreshing at the same instant is:
+
+```
+P(all channels stall) = P(one channel stalls)^N
+```
+
+where N is the number of channels. For two channels each with a ~5% stall probability, the joint probability is around 0.25% — and in practice it is far lower because the refresh counters are uncorrelated and the stall window is a fraction of tREFI.
+
+<Tip>
+  This is a hedged bet, not a retry. The reads fire concurrently; you are not waiting for one channel to fail before trying the other.
+</Tip>
+
+## How Tailslayer places replicas on different channels
+
+The physical memory address bit that determines which DRAM channel a given address routes to is called the **channel bit**. In Tailslayer's default configuration:
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `DEFAULT_CHANNEL_BIT` | `8` | Bit 8 of the physical address selects the channel |
+| `DEFAULT_CHANNEL_OFFSET` | `256` bytes | Spacing between replicas |
+| `DEFAULT_NUM_CHANNELS` | `2` | Number of independent channels |
+
+Bit 8 of the physical address corresponds to a byte offset of 2⁸ = 256. By placing replica 0 at `base` and replica 1 at `base + 256`, the two addresses differ only in bit 8 — guaranteeing they are routed to different channels.
+
+```cpp
+inline constexpr int DEFAULT_CHANNEL_OFFSET = 256;
+inline constexpr int DEFAULT_CHANNEL_BIT    = 8;
+inline constexpr int DEFAULT_NUM_CHANNELS   = 2;
+```
+
+During `setup_memory()`, the `HedgedReader` sets each replica's base pointer using this offset:
+
+```cpp
+char* base = static_cast<char*>(replica_page_);
+for (std::size_t i = 0; i < N; ++i) {
+    replicas_[i] = reinterpret_cast<T*>(base + (i * channel_offset_));
+}
+```
+
+Replica 0 starts at `base + 0`, replica 1 at `base + 256`, replica 2 at `base + 512`, and so on. Each increment flips a different channel-selection bit, placing successive replicas on successive channels.
+
+<Note>
+  The channel bit value (8) is hardware-specific. It has been validated on AMD, Intel, and AWS Graviton. For systems with a different channel interleaving scheme, you can pass a custom `channel_bit` to the `HedgedReader` constructor.
+</Note>
+
+## The hedged read
+
+Once data is replicated, `start_workers()` launches one dedicated thread per replica. Each thread spins on a **signal function** that you provide, waiting for the application to indicate that a read is needed. When the signal fires, all threads unblock and read their respective replica simultaneously:
+
+<Steps>
+  <Step title="All workers unblock together">
+    The signal function returns the logical index to read. Every worker thread receives the same index at approximately the same time.
+  </Step>
+  <Step title="Each worker reads its own channel">
+    Each thread calls `get_next_logical_index_address` to translate the logical index to its channel-specific physical address, then performs the load.
+  </Step>
+  <Step title="First result wins">
+    The thread whose channel is not in a refresh stall completes the load first and immediately calls `final_work` with the value. The other thread(s) also complete shortly after, but the critical path is already done.
+  </Step>
+</Steps>
+
+## Why this works at the hardware level
+
+<AccordionGroup>
+  <Accordion title="Hugepage allocation ensures predictable channel assignment">
+    Tailslayer allocates a 1 GB hugepage (`MAP_HUGETLB`). Hugepages are physically contiguous, which means the offset arithmetic on virtual addresses translates directly and predictably to the same offsets on physical addresses. Without physical contiguity, the OS could map adjacent virtual pages to non-adjacent physical pages, breaking the channel calculation.
+  </Accordion>
+  <Accordion title="The channel bit is not documented by CPU vendors">
+    The mapping from physical address bits to DRAM channels is part of the memory controller's interleaving policy. It is not published in official datasheets. Tailslayer's default value of bit 8 was determined empirically using `trefi_probe.c` and confirmed to work across AMD EPYC, Intel Xeon, and AWS Graviton platforms.
+  </Accordion>
+  <Accordion title="N-way hedging for additional resilience">
+    The default configuration uses two replicas across two channels. For even lower tail latency — at the cost of additional memory and CPU cores — you can configure more replicas. The N-way benchmark in `discovery/benchmark/` exercises this path. Each additional replica reduces the already-small joint stall probability by another order of magnitude.
+  </Accordion>
+</AccordionGroup>
+
+<Warning>
+  Each `insert` call writes the value to all N replicas. Memory consumption scales linearly with the number of channels. With the default 1 GB hugepage and two channels, the effective usable capacity per channel is 512 MB.
+</Warning>

@@ -1,0 +1,124 @@
+---
+title: Signal function
+description: How to write the wait_work signal function that blocks until an external event fires and returns the logical index to read.
+---
+
+The signal function is the first half of what you provide to `HedgedReader`. It runs inside each replica worker thread, blocking until the event that triggers your latency-sensitive read actually occurs. When it returns, the read fires immediately.
+
+## Signature
+
+```cpp
+[[gnu::always_inline]] inline std::size_t my_signal();
+```
+
+The function must:
+
+- Return `std::size_t` — the **logical index** of the element to read (the same index you used when calling `insert`).
+- Be marked `[[gnu::always_inline]] inline` to eliminate the call overhead. Because this function sits on the hot path of a pinned, spinning thread, even a single call instruction is worth removing.
+- Accept no arguments, or compile-time arguments via `ArgList` — see [Passing arguments](/guides/arguments).
+
+## How it is called
+
+`start_workers` launches one thread per replica. Each thread pins itself to a dedicated core and immediately calls your signal function:
+
+```cpp
+// Inside HedgedReader::worker_func (simplified)
+std::size_t read_index = wait_work(WaitArgs...);
+T* target_addr = get_next_logical_index_address(worker_idx, read_index);
+final_work(*target_addr, WorkArgs...);
+```
+
+All replica threads call your signal function at the same time, on separate pinned cores. They all block together, and they all unblock together when the function returns. Whichever replica finishes the memory read first delivers its value to the work function.
+
+## The real example: TSC-based timing loop
+
+The signal function in `tailslayer_example.cpp` uses the CPU timestamp counter to wait for approximately 2 billion cycles before triggering the read:
+
+```cpp
+[[gnu::always_inline]] inline std::size_t dummy_read_signal() {
+    uint64_t starting_time_dumb = tailslayer::detail::rdtsc_lfence();
+    tailslayer::detail::rdtsc_lfence();
+    uint64_t num_cycles{0};
+    do {
+        num_cycles = tailslayer::detail::rdtsc_lfence() - starting_time_dumb;
+    } while (num_cycles < 2000000000);
+
+    std::size_t index_to_read = 1; // Signal: read the value at logical index 1
+    return index_to_read;
+}
+```
+
+The function spins in a tight TSC loop, re-reading the counter on every iteration. When the elapsed cycle count exceeds the threshold, it returns the logical index `1` — telling each worker to read the second value that was inserted.
+
+In a production use case, replace the cycle-counting loop with whatever condition your application uses to detect the event — an incoming network packet flag, a lock-free queue notification, a shared atomic, and so on.
+
+## TSC timing utilities
+
+Tailslayer exposes two TSC helper functions in the `tailslayer::detail` namespace for use inside signal functions:
+
+<CardGroup cols={2}>
+  <Card title="rdtsc_lfence()" icon="clock">
+    Issues `lfence` then `rdtsc`. The fence prevents out-of-order execution from reading the counter before earlier instructions retire. Use this for the **start** of a timed interval.
+
+    ```cpp
+    uint64_t t0 = tailslayer::detail::rdtsc_lfence();
+    ```
+  </Card>
+  <Card title="rdtscp_lfence()" icon="clock">
+    Issues `rdtscp` (which serialises on its own) then `lfence`. Use this for the **end** of a timed interval, after the event has been observed.
+
+    ```cpp
+    uint64_t t1 = tailslayer::detail::rdtscp_lfence();
+    ```
+  </Card>
+</CardGroup>
+
+Both functions return a `uint64_t` TSC value. Subtracting start from end gives elapsed cycles. The starting-time pattern used in the example is:
+
+```cpp
+uint64_t starting_time_dumb = tailslayer::detail::rdtsc_lfence();
+// ... second rdtsc_lfence call warms up the instruction cache ...
+uint64_t num_cycles{0};
+do {
+    num_cycles = tailslayer::detail::rdtsc_lfence() - starting_time_dumb;
+} while (num_cycles < threshold);
+```
+
+The second `rdtsc_lfence()` call before the loop is an instruction-cache warm-up — it ensures the TSC instruction itself is resident in the instruction cache before the tight loop begins.
+
+## Returning the index
+
+The value you return from the signal function is the **logical index** passed to `get_next_logical_index_address` to compute the physical address within each replica. It must match an index you populated with `insert` before calling `start_workers`.
+
+```cpp
+std::size_t index_to_read = 1; // reads the second inserted value
+return index_to_read;
+```
+
+Returning an out-of-bounds index will produce undefined behaviour. The index is not bounds-checked at read time.
+
+## Writing effective signal functions
+
+<Tip>
+  Keep the signal function as tight as possible. It runs on a pinned core that does nothing else but spin. Any branch misprediction, cache miss, or function call overhead directly delays the read from the moment the event fires.
+</Tip>
+
+<Warning>
+  Do not call `std::this_thread::sleep_for` or any blocking syscall inside the signal function. Sleeping yields the core, which defeats the purpose of pinning and introduces scheduling jitter at exactly the moment you need the lowest possible latency.
+</Warning>
+
+A well-structured signal function looks like this:
+
+```cpp
+[[gnu::always_inline]] inline std::size_t my_signal() {
+    // Spin until the event condition is met
+    while (!event_ready.load(std::memory_order_acquire)) {
+        // tight spin — no sleep, no syscall
+    }
+
+    // Return the index to read
+    return target_index;
+}
+```
+
+Where `event_ready` is a `std::atomic<bool>` set by another thread (or by an interrupt handler, a network callback, or any other mechanism) when the time-sensitive data is available.

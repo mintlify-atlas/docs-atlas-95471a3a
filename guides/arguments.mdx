@@ -1,0 +1,145 @@
+---
+title: Passing arguments
+description: How to pass compile-time arguments to signal and work functions using ArgList template parameters.
+---
+
+By default, the signal and work functions take no arguments beyond the value itself. When you need to pass fixed configuration into either function — a threshold, a callback ID, a global constant — use `ArgList` to bind compile-time values at the `HedgedReader` template instantiation site.
+
+## What ArgList is
+
+`ArgList` is a variadic template that holds a list of compile-time values:
+
+```cpp
+template <auto... Vals>
+struct ArgList {};
+```
+
+You pass it as the fourth and fifth template parameters to `HedgedReader`. The values in each `ArgList` are forwarded as trailing arguments when calling the corresponding function.
+
+## Template syntax
+
+```cpp
+tailslayer::HedgedReader<
+    T,                                           // element type
+    signal_fn,                                   // signal function
+    work_fn,                                     // work function
+    tailslayer::ArgList<arg1, arg2>,             // compile-time args to signal_fn
+    tailslayer::ArgList<arg3>                    // compile-time args to work_fn
+> reader{};
+```
+
+With this instantiation:
+
+- `signal_fn` is called as `signal_fn(arg1, arg2)`.
+- `work_fn` is called as `work_fn(*addr, arg3)` — the value from the read is always the first argument.
+
+Both `ArgList` parameters default to `ArgList<>` (empty), so you can omit them entirely when you have no arguments to pass.
+
+## Real example: dummy_read_signal2 and dummy_final_work2
+
+`tailslayer_example.cpp` includes a pair of functions that accept arguments:
+
+```cpp
+// Signal function: takes two int arguments
+[[gnu::always_inline]] inline std::size_t dummy_read_signal2(int arg1, int arg2) {
+    std::cout << "Hi with args: " << arg1 << " " << arg2 << "\n";
+    return 0; // Index to read
+}
+
+// Work function: takes the value and one int argument
+template <typename T>
+[[gnu::always_inline]] inline void dummy_final_work2(T val, int arg2) {
+    std::cout << "Hi with args: " << +val << " " << arg2 << "\n";
+}
+```
+
+And the corresponding `HedgedReader` instantiation (shown as a comment in the example):
+
+```cpp
+tailslayer::HedgedReader<
+    target_size_t,
+    dummy_read_signal2,
+    dummy_final_work2<target_size_t>,
+    tailslayer::ArgList<1, 2>,   // passes 1 and 2 to dummy_read_signal2
+    tailslayer::ArgList<2>       // passes 2 to dummy_final_work2
+> reader_args{};
+
+reader_args.insert(0x43);
+reader_args.insert(0x44);
+reader_args.start_workers();
+```
+
+When the workers run:
+
+- Each worker calls `dummy_read_signal2(1, 2)` and blocks there.
+- When the signal returns index `0`, the worker reads the value at logical index 0 (`0x43`) from its replica.
+- The worker calls `dummy_final_work2(0x43, 2)`.
+
+## Argument rules
+
+<AccordionGroup>
+  <Accordion title="Arguments are compile-time constants">
+    The values in `ArgList` are `auto` non-type template parameters. They must be known at compile time — integer literals, `constexpr` variables, `enum` values, and pointers to objects with static storage duration are all valid. Runtime variables are not.
+  </Accordion>
+  <Accordion title="Argument types must match the function signature exactly">
+    The compiler deduces argument types from the `auto... Vals` pack. If your function expects `int` and you write `ArgList<1>`, the deduced type is `int`. If you write `ArgList<1ULL>`, the deduced type is `unsigned long long`. Make sure the deduced types match your function's parameter types to avoid implicit conversion warnings.
+  </Accordion>
+  <Accordion title="The value argument always comes first in the work function">
+    `final_work` is always called as `final_work(*target_addr, WorkArgs...)`. The dereferenced memory value is the first parameter. The `WorkArgs` follow it. Do not reorder them.
+  </Accordion>
+  <Accordion title="Omitting ArgList uses the empty default">
+    If you don't need arguments for one function but do for the other, pass `tailslayer::ArgList<>` explicitly for the one with no arguments:
+
+    ```cpp
+    tailslayer::HedgedReader<T, signal_fn, work_fn, tailslayer::ArgList<>, tailslayer::ArgList<42>> reader{};
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Full example with two signal args and one work arg
+
+```cpp
+#include <tailslayer/hedged_reader.hpp>
+#include <iostream>
+
+static constexpr int THRESHOLD_CYCLES = 500;
+static constexpr int CHANNEL_ID = 2;
+
+[[gnu::always_inline]] inline std::size_t my_signal(int threshold, int channel) {
+    uint64_t t0 = tailslayer::detail::rdtsc_lfence();
+    uint64_t elapsed{0};
+    do {
+        elapsed = tailslayer::detail::rdtsc_lfence() - t0;
+    } while (elapsed < static_cast<uint64_t>(threshold));
+
+    (void)channel; // use channel to select which index to return if needed
+    return 0;
+}
+
+template <typename T>
+[[gnu::always_inline]] inline void my_work(T val, int channel) {
+    std::cout << "Channel " << channel << " delivered: " << +val << "\n";
+}
+
+int main() {
+    using T = uint8_t;
+    tailslayer::pin_to_core(tailslayer::CORE_MAIN);
+
+    tailslayer::HedgedReader<
+        T,
+        my_signal,
+        my_work<T>,
+        tailslayer::ArgList<THRESHOLD_CYCLES, CHANNEL_ID>,
+        tailslayer::ArgList<CHANNEL_ID>
+    > reader{};
+
+    reader.insert(0xAB);
+    reader.start_workers();
+
+    return 0;
+}
+```
+
+<Tip>
+  `ArgList` is most useful for injecting configuration that is fixed for a given program run but would otherwise require a global variable or a lambda capture. Since the values are embedded in the template instantiation, the compiler can propagate them as constants directly into the inlined function body — no load, no indirection.
+</Tip>

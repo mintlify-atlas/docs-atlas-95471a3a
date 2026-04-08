@@ -1,0 +1,143 @@
+---
+title: Configuration
+description: HedgedReader constructor parameters, compile-time constants, capacity calculation, and hardware-specific tuning guidance.
+---
+
+`HedgedReader` exposes three constructor parameters that control how replicas are laid out across DRAM channels, and one template parameter that controls the number of replicas. The defaults work correctly on AMD, Intel, and AWS Graviton hardware without modification.
+
+## Constructor parameters
+
+```cpp
+HedgedReader(
+    int channel_offset  = DEFAULT_CHANNEL_OFFSET,   // 256
+    int channel_bit     = DEFAULT_CHANNEL_BIT,       // 8
+    std::size_t num_channels = DEFAULT_NUM_CHANNELS  // 2
+);
+```
+
+<ParamField path="channel_offset" type="int" default="256">
+  The byte offset between adjacent replica base addresses within the hugepage. Each replica starts at `base + i * channel_offset`. Setting this to 256 bytes places consecutive replicas on different physical DRAM channels on the supported hardware.
+
+  **Constraint:** Must be a multiple of `sizeof(T)`. The constructor asserts this at runtime. A non-multiple offset would misalign element addresses and produce incorrect reads.
+
+  **Effect on capacity:** A larger `channel_offset` reduces the total number of elements that fit in the 1 GB hugepage. A smaller offset allows more elements but risks placing replicas on the same DRAM channel, defeating the purpose of hedging.
+</ParamField>
+
+<ParamField path="channel_bit" type="int" default="8">
+  The bit position in the physical address that the memory controller uses to select the DRAM channel. On the supported platforms, bit 8 is the channel-select bit, meaning that addresses differing at bit 8 map to different channels.
+
+  This value is hardware-specific. It is used internally to verify that the computed replica addresses actually land on different channels. Changing it incorrectly causes replicas to collide on the same channel, which eliminates the latency benefit.
+</ParamField>
+
+<ParamField path="num_channels" type="std::size_t" default="2">
+  The number of distinct DRAM channels available on the system. This bounds how many replicas you can use — the constructor asserts `N <= num_channels`.
+
+  Most consumer and server systems have 2 or 4 channels. The benchmark in `discovery/benchmark/` supports N-way hedging for systems with more channels.
+</ParamField>
+
+## Template parameter: N (number of replicas)
+
+```cpp
+template <
+    typename T,
+    auto wait_work,
+    auto final_work,
+    typename WaitArgs = ArgList<>,
+    typename WorkArgs = ArgList<>,
+    std::size_t N = DEFAULT_NUM_REPLICAS   // default 2
+>
+class HedgedReader;
+```
+
+`N` controls how many copies of each inserted value are maintained, and how many worker threads are spawned by `start_workers`. Each replica gets its own thread, its own pinned core, and its own physical address range within the hugepage.
+
+The constructor asserts `N <= num_channels`. You cannot have more replicas than channels — there would be nowhere to place the extra copies that is physically distinct.
+
+## Constants reference
+
+| Constant | Value | Description |
+|---|---|---|
+| `DEFAULT_CHANNEL_OFFSET` | `256` | Default byte offset between replica base addresses |
+| `DEFAULT_CHANNEL_BIT` | `8` | Default channel-select bit position in physical address |
+| `DEFAULT_NUM_CHANNELS` | `2` | Default number of DRAM channels |
+| `DEFAULT_NUM_REPLICAS` | `2` | Default number of replicas (template parameter N) |
+| `SUPERPAGE_SIZE` | `1 073 741 824` (1 GiB) | Size of the hugepage allocated by `HedgedReader` |
+| `CORE_MEAS_A` | `11` | Core assigned to replica 0 worker thread |
+| `CORE_MEAS_B` | `12` | Core assigned to replica 1 worker thread |
+| `CORE_MAIN` | `14` | Recommended core for the main thread |
+
+All constants are in the `tailslayer` namespace and defined as `inline constexpr` in `hedged_reader.hpp`.
+
+## Capacity calculation
+
+The maximum number of elements that can be inserted is determined by the hugepage size and the channel geometry:
+
+```
+elements_per_chunk = channel_offset / sizeof(T)
+stride_bytes       = num_channels * channel_offset
+max_strides        = SUPERPAGE_SIZE / stride_bytes
+capacity           = max_strides * elements_per_chunk
+```
+
+With the defaults (`channel_offset = 256`, `num_channels = 2`, `T = uint8_t`):
+
+```
+elements_per_chunk = 256 / 1 = 256
+stride_bytes       = 2 * 256 = 512
+max_strides        = 1 073 741 824 / 512 = 2 097 152
+capacity           = 2 097 152 * 256 = 536 870 912 elements
+```
+
+For a larger type such as `uint64_t` (8 bytes):
+
+```
+elements_per_chunk = 256 / 8 = 32
+capacity           = 2 097 152 * 32 = 67 108 864 elements
+```
+
+Call `reader.capacity()` at runtime to retrieve the precomputed value.
+
+## Hardware-specific tuning
+
+<Warning>
+  Do not change `channel_offset` or `channel_bit` unless you have characterised your specific CPU and memory controller. Using incorrect values places all replicas on the same DRAM channel. The hedging strategy then provides no benefit — you get the overhead of multiple threads with none of the tail latency reduction.
+</Warning>
+
+The default values were reverse-engineered through hardware analysis and validated on:
+
+- AMD processors
+- Intel processors
+- AWS Graviton (ARM)
+
+If you are running on a platform not covered by this list, or on a system with a non-standard memory topology, use the `discovery/benchmark/` tool to characterise your hardware:
+
+```bash
+cd discovery/benchmark
+make
+sudo chrt -f 99 ./hedged_read_cpp --all --channel-bit 8
+```
+
+Run the benchmark with `--channel-bit` set to different values and look for the configuration that produces the greatest tail latency reduction. The winning `channel-bit` value can then be passed as `channel_bit` to the `HedgedReader` constructor.
+
+## Custom configuration example
+
+To use 4 replicas across 4 DRAM channels with a 512-byte offset:
+
+```cpp
+tailslayer::HedgedReader<
+    uint64_t,
+    my_signal,
+    my_work<uint64_t>,
+    tailslayer::ArgList<>,
+    tailslayer::ArgList<>,
+    4                              // N = 4 replicas
+> reader{
+    512,    // channel_offset: 512 bytes between replicas
+    8,      // channel_bit: bit 8 is the channel selector
+    4       // num_channels: 4 DRAM channels available
+};
+```
+
+<Note>
+  When `N > 2`, worker threads for replicas 2 and beyond are assigned to cores starting at `CORE_MEAS_B + (i - 1)` — that is, cores 13, 14, 15, and so on. Make sure those cores exist on your system and are not shared with the main thread or other latency-sensitive processes.
+</Note>

@@ -1,0 +1,112 @@
+---
+title: 'DRAM refresh'
+description: 'How periodic DRAM refresh commands cause latency spikes and why they are invisible at the median but catastrophic for tail latency.'
+---
+
+DRAM cells store a bit as a charge on a capacitor. That charge leaks over time — typically within tens of milliseconds — so the memory controller must periodically re-energise every row before the data degrades. This operation is called a **refresh**.
+
+## The refresh interval: tREFI
+
+The memory controller issues a `REF` command on a fixed schedule governed by the **refresh interval**, known as **tREFI**. On DDR4 systems operating at normal temperature, tREFI is approximately **7.8 µs** — roughly 128,000 refresh commands per second across the entire DRAM array.
+
+<Note>
+  `trefi_probe.c` uses `DEFAULT_TREFI_US = 7.8` as the expected interval when analysing inter-spike periodicity.
+</Note>
+
+During a refresh, the targeted row is temporarily taken offline. Any read or write that arrives for an address in that row must stall until the refresh completes. The stall duration is typically on the order of hundreds of nanoseconds to a few microseconds.
+
+## Why median latency looks fine
+
+The fraction of time spent in refresh is small. With a ~7.8 µs interval and a refresh duration of roughly 350 ns, the memory controller is refreshing for less than 5% of any given microsecond. Random accesses are overwhelmingly likely to land outside a refresh window, so the **median latency is unaffected**.
+
+The pathology shows up only in high-percentile measurements:
+
+- **p50 / p90** — normal DRAM latency, no refresh involvement
+- **p99** — occasional refresh stalls begin to appear
+- **p99.9 / p99.99** — dominated by refresh stalls; latency can be several times higher than the median
+
+This is the defining characteristic of a DRAM refresh spike: it is **invisible at the median and catastrophic at the tail**.
+
+## How trefi_probe.c measures refresh stalls
+
+`trefi_probe.c` detects refresh stalls by forcing every probe to go to DRAM — bypassing all CPU caches — and measuring the round-trip time with cycle-accurate TSC timestamps.
+
+### The core timing probe
+
+```c
+static inline uint64_t timed_probe(volatile char *addr)
+{
+    clflush_addr(addr);
+    mfence_inst();
+    lfence_inst();
+    uint64_t t0 = rdtsc_lfence();
+    *(volatile char *)addr;
+    uint64_t t1 = rdtscp_lfence();
+    return t1 - t0;
+}
+```
+
+<Steps>
+  <Step title="Evict the cache line">
+    `clflush` removes the target address from all CPU cache levels. The next load is guaranteed to travel all the way to DRAM.
+  </Step>
+  <Step title="Serialise the pipeline">
+    `mfence` drains the store buffer; `lfence` prevents the CPU from executing any subsequent instructions out-of-order before the fence retires.
+  </Step>
+  <Step title="Capture the start timestamp">
+    `lfence` + `rdtsc` records the TSC value with no speculative load executed ahead of it.
+  </Step>
+  <Step title="Issue the load">
+    The volatile dereference forces an actual memory read. Because the cache line was flushed, this goes to DRAM.
+  </Step>
+  <Step title="Capture the end timestamp">
+    `rdtscp` + `lfence` captures the TSC after the load retires, giving a cycle-accurate measurement of the full DRAM round-trip.
+  </Step>
+</Steps>
+
+### Main probe loop and spike collection
+
+The probe loop runs millions of iterations, recording the TSC timestamp and latency of every access that exceeds a threshold (by default, 2× the median):
+
+```c
+for (int i = 0; i < n_probes; i++) {
+    clflush_addr(addr);
+    mfence_inst();
+    lfence_inst();
+    uint64_t t0 = rdtsc_lfence();
+    *(volatile char *)addr;
+    uint64_t t1 = rdtscp_lfence();
+    uint64_t lat = t1 - t0;
+
+    if (lat > threshold && n_spikes < MAX_SPIKES) {
+        spikes[n_spikes].tsc = t0;
+        spikes[n_spikes].latency = lat;
+        n_spikes++;
+    }
+}
+```
+
+### Periodicity analysis
+
+After collection, the probe computes inter-spike intervals and bins them at multiples of the expected tREFI period (1T, 2T, 3T). If more than 30% of intervals fall near a tREFI harmonic, the tool reports a `PERIODIC` verdict, confirming that the observed spikes are caused by DRAM refresh rather than unrelated controller noise.
+
+## How refresh stalls appear in practice
+
+<AccordionGroup>
+  <Accordion title="Spike magnitude">
+    A typical DDR4 refresh stall adds 300–800 ns to the affected access. At 3 GHz, that translates to roughly 900–2400 TSC cycles above the normal DRAM latency of ~200–400 cycles.
+  </Accordion>
+  <Accordion title="Spike frequency">
+    With tREFI ≈ 7.8 µs, a continuously probing thread expects to hit a refresh window roughly once every few thousand probes, depending on access rate. The exact hit rate depends on how long each individual probe takes relative to tREFI.
+  </Accordion>
+  <Accordion title="Missed refreshes and harmonics">
+    If the CPU is heavily loaded or the OS introduces scheduling jitter, the memory controller may defer a refresh and then issue multiple back-to-back REF commands to catch up. This produces latency spikes at 2T and 3T intervals, which is why the periodicity analysis checks for harmonics.
+  </Accordion>
+  <Accordion title="Channel independence">
+    Each DRAM channel runs its own refresh counter. A refresh stall on channel 0 has no effect on accesses to channel 1. Tailslayer exploits this property directly — see [Channel hedging](/concepts/channel-hedging).
+  </Accordion>
+</AccordionGroup>
+
+<Warning>
+  Refresh stalls cannot be eliminated by tuning CPU or OS parameters. They are a fundamental property of DRAM physics. The only way to avoid them is to ensure that a non-stalled channel is always available to service the read.
+</Warning>

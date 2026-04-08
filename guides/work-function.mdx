@@ -1,0 +1,112 @@
+---
+title: Work function
+description: How to write the final_work function that receives the read value immediately after the hedged read fires.
+---
+
+The work function is the second half of what you provide to `HedgedReader`. It is called the instant a replica worker completes its read, with the dereferenced value as its argument. This is the latency-critical exit point — everything before it was preparation, and this is where your application actually uses the data.
+
+## Signature
+
+```cpp
+template <typename T>
+[[gnu::always_inline]] inline void my_work(T val);
+```
+
+The function must:
+
+- Return `void`.
+- Accept `T val` as its first argument, where `T` matches the element type used when instantiating `HedgedReader`.
+- Be marked `[[gnu::always_inline]] inline`. The work function executes in the worker thread immediately after the read — inlining it eliminates the call frame and keeps the hot path as short as possible.
+- Accept no additional arguments, or compile-time arguments via `ArgList` — see [Passing arguments](/guides/arguments).
+
+## How it is called
+
+After the signal function returns an index, each worker computes the physical address for its replica and dereferences it:
+
+```cpp
+// Inside HedgedReader::worker_func (simplified)
+std::size_t read_index = wait_work(WaitArgs...);
+T* target_addr = get_next_logical_index_address(worker_idx, read_index);
+final_work(*target_addr, WorkArgs...);
+```
+
+`*target_addr` is the stored value, read directly from the replica's physical memory address. That value is passed by value to `final_work`. No intermediate copy, no heap allocation.
+
+## The real example: dummy_final_work
+
+The work function in `tailslayer_example.cpp` uses an `asm volatile` constraint to force the compiler to materialise the read, then prints the value:
+
+```cpp
+template <typename T>
+[[gnu::always_inline]] inline void dummy_final_work(T val) {
+    asm volatile("" :: "r"(val)); // Prevent the compiler from optimising away the read
+    std::cout << "Val: " << +val << "\n";
+}
+```
+
+### The asm volatile pattern
+
+```cpp
+asm volatile("" :: "r"(val));
+```
+
+This is an empty inline assembly statement with `val` listed as an input in a general-purpose register. It has two effects:
+
+1. It forces the compiler to load `val` into a register before the assembly block, which prevents dead-store elimination from removing the read entirely.
+2. The `volatile` qualifier prevents the compiler from reordering or removing the statement.
+
+In benchmarking and measurement code, this pattern is essential. Without it, the compiler may determine that `val` is never used in a meaningful way and elide the entire read.
+
+In production code, replace the `asm volatile` statement with your actual processing logic. The `std::cout` line is only present for demonstration purposes.
+
+## Which thread executes the work function
+
+The work function runs on whichever replica worker thread completes its read first. With two replicas running on separate cores, both execute the signal function simultaneously and both attempt the read at roughly the same time. The one whose DRAM channel is not in a refresh stall at that moment finishes first and calls the work function.
+
+<Warning>
+  Both workers may call the work function if they finish their reads at nearly the same time. Design your work function to be safe under concurrent or duplicate calls. If you must restrict execution to exactly once, use a `std::atomic_flag` or `std::once_flag` inside the function.
+</Warning>
+
+A safe "exactly once" pattern using `std::atomic_flag`:
+
+```cpp
+std::atomic_flag work_done = ATOMIC_FLAG_INIT;
+
+template <typename T>
+[[gnu::always_inline]] inline void my_work(T val) {
+    if (!work_done.test_and_set(std::memory_order_acq_rel)) {
+        // Only the first thread to arrive executes this block
+        process(val);
+    }
+}
+```
+
+## Writing effective work functions
+
+<Tip>
+  The work function is the end of the hot path. Every instruction here adds latency between the moment your signal fires and the moment your application has the result. Keep it as minimal as possible.
+</Tip>
+
+For latency-sensitive code where you want to record cycle counts, use TSC reads bracketing the read in the worker:
+
+```cpp
+template <typename T>
+[[gnu::always_inline]] inline void my_work(T val) {
+    uint64_t t1 = tailslayer::detail::rdtscp_lfence();
+    // t1 - t0 gives the latency from signal to read completion
+    // Store or process val here
+    asm volatile("" :: "r"(val));
+}
+```
+
+For code that writes to a shared result location, prefer a single atomic store:
+
+```cpp
+std::atomic<uint8_t> result{0};
+
+[[gnu::always_inline]] inline void my_work(uint8_t val) {
+    result.store(val, std::memory_order_release);
+}
+```
+
+This is safe even if both replica workers call it simultaneously — the atomic store is linearisable and the last write wins, but both replicas hold the same value so the result is correct either way.
